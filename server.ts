@@ -42,11 +42,48 @@ async function createCustomServer() {
 
     setupSocket(io);
 
-    // Start the server
-    server.listen(currentPort, hostname, () => {
-      console.log(`> Ready on http://${hostname}:${currentPort}`);
-      console.log(`> Socket.IO server running at ws://${hostname}:${currentPort}/api/socketio`);
-    });
+    // Start the server with retry if port is in use.
+    // Try ports from currentPort..currentPort+9 (10 attempts)
+    const maxAttempts = 10
+    let portToTry = currentPort
+
+    const listenWithRetry = (attempt: number): Promise<number> => {
+      return new Promise((resolve, reject) => {
+        const onError = (err: any) => {
+          if (err && err.code === 'EADDRINUSE') {
+            console.warn(`Port ${portToTry} in use, trying next port...`)
+            server.removeListener('error', onError)
+            if (attempt + 1 < maxAttempts) {
+              portToTry = currentPort + (attempt + 1)
+              // small delay before retrying
+              setTimeout(() => listenWithRetry(attempt + 1).then(resolve).catch(reject), 200)
+            } else {
+              reject(new Error(`All ports ${currentPort}-${currentPort + maxAttempts - 1} are in use.`))
+            }
+          } else {
+            server.removeListener('error', onError)
+            reject(err)
+          }
+        }
+
+        server.once('error', onError)
+        server.once('listening', () => {
+          server.removeListener('error', onError)
+          resolve(portToTry)
+        })
+
+        server.listen(portToTry, hostname)
+      })
+    }
+
+    try {
+      const boundPort = await listenWithRetry(0)
+      console.log(`> Ready on http://${hostname}:${boundPort}`)
+      console.log(`> Socket.IO server running at ws://${hostname}:${boundPort}/api/socketio`)
+    } catch (err) {
+      console.error('Server failed to start:', err)
+      process.exit(1)
+    }
 
   } catch (err) {
     console.error('Server startup error:', err);

@@ -30,3 +30,11 @@ model Post {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
+
+// Snapshot of detections reported by clients or produced by the detector
+model DetectionSnapshot {
+  id        String   @id @default(cuid())
+  timestamp DateTime @default(now())
+  // JSON payload containing the detections array captured from client
+  payload   Json
+}

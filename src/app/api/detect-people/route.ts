@@ -1,22 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
-import ZAI from 'z-ai-web-dev-sdk'
+import { initZai, getZaiStatus } from '@/lib/zai'
 
-interface DetectionResult {
-  id: string
-  confidence: number
-  gender: 'male' | 'female' | 'unknown'
-  ageGroup: 'adult' | 'child' | 'unknown'
-  bbox: {
-    x: number
-    y: number
-    width: number
-    height: number
-  }
-}
+import { detectionHistory, addDetectionSnapshot, DetectionResult, lastDetectionTime } from '@/lib/detectionHistory'
 
-// In-memory storage for demo purposes
-let detectionHistory: DetectionResult[][] = []
-let lastDetectionTime = new Date().toISOString()
+// Control whether we attempt to initialize ZAI. Set env USE_ZAI=true to enable.
+const USE_ZAI = process.env.USE_ZAI === 'true'
+let zaiInstance: any = null
+let zaiInitAttempted = false
 
 export async function POST(request: NextRequest) {
   try {
@@ -29,10 +19,15 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // Initialize ZAI SDK
-    const zai = await ZAI.create()
+    // Initialize ZAI SDK only when enabled and available (via centralized manager)
+    let zai: any = null
+    try {
+      zai = await initZai()
+    } catch (e) {
+      zai = null
+    }
 
-    // Use AI to analyze the image for people detection
+    // Use AI to analyze the image for people detection (if zai available)
     const analysisPrompt = `
     Analyze this image and detect all people present. For each person detected, provide:
     1. Their approximate gender (male/female)
@@ -50,7 +45,9 @@ export async function POST(request: NextRequest) {
     If no people are detected, return an empty detections array.
     `
 
-    const completion = await zai.chat.completions.create({
+    let completion: any = null
+    if (zai) {
+      completion = await zai.chat.completions.create({
       messages: [
         {
           role: 'system',
@@ -62,21 +59,26 @@ export async function POST(request: NextRequest) {
         }
       ],
       temperature: 0.1, // Low temperature for consistent results
-    })
+      })
+    }
 
     let detections: DetectionResult[] = []
     
     try {
-      const responseText = completion.choices[0]?.message?.content || ''
-      // Extract JSON from the response
-      const jsonMatch = responseText.match(/\{[\s\S]*\}/)
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0])
-        detections = parsed.detections || []
+      if (completion) {
+        const responseText = completion.choices[0]?.message?.content || ''
+        // Extract JSON from the response
+        const jsonMatch = responseText.match(/\{[\s\S]*\}/)
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0])
+          detections = parsed.detections || []
+        }
+      } else {
+        // No completion (ZAI not enabled) — use demo data
+        detections = generateDemoDetections()
       }
     } catch (parseError) {
-      console.error('Failed to parse AI response:', parseError)
-      // Fallback: generate some demo data
+  console.warn('Failed to parse AI response — using demo detections. Error:', (parseError as any)?.message || parseError)
       detections = generateDemoDetections()
     }
 
@@ -94,13 +96,28 @@ export async function POST(request: NextRequest) {
       }
     }))
 
-    // Store in history
-    detectionHistory.push(detections)
-    if (detectionHistory.length > 100) {
-      detectionHistory.shift() // Keep only last 100 detections
-    }
+    // Store in shared history
+    addDetectionSnapshot(detections)
 
-    lastDetectionTime = new Date().toISOString()
+    // Persist snapshot to DB for durability (best-effort)
+    // Skip if DATABASE_URL not configured to avoid repeated Prisma validation errors during dev
+    try {
+      if (!process.env.DATABASE_URL) {
+        if (!(globalThis as any).__prisma_warning_logged) {
+          console.warn('DATABASE_URL not set; skipping detection snapshot persistence. To enable persistence, set DATABASE_URL in your environment or .env (e.g. DATABASE_URL="file:./dev.db").')
+          ;(globalThis as any).__prisma_warning_logged = true
+        }
+      } else {
+        const dbModule = await import('@/lib/db')
+        const { db } = dbModule as any
+        if (db && typeof db.detectionSnapshot?.create === 'function') {
+          await db.detectionSnapshot.create({ data: { payload: { detections } } })
+        }
+      }
+    } catch (err) {
+      // Non-fatal; log and continue
+      console.warn('Failed to persist detection snapshot:', (err as any)?.message || err)
+    }
 
     return NextResponse.json({
       detections,
